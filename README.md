@@ -1,9 +1,8 @@
 # 使い方
 
-1. `LAUNCH_GUI.bat` を起動
-2. 画面の指示に従って使いたいツールや起動するツールをカスタマイズ
-3. 「セットアップを開始」をクリック
-4. 完了
+1. `LAUNCH_GUI.bat` をダブルクリック
+2. GUI に使える Python が見つからない場合は、ターミナルで「1. Python を導入する」または「2. 簡易版のツールセットアップを実行する」を選ぶ
+3. GUI が開いたら、導入・起動するツールを選び、「セットアップを開始」をクリック
 
 ---
 
@@ -40,6 +39,18 @@ Chrome が見つからない場合、タブは開かずログにスキップ理�
 - **GUI 起動**: Python 3（標準ライブラリ `tkinter` 同梱）
 - **PowerShell**: Windows PowerShell 5.1 以上
 - **自動取得系ソフト**（ChatGPT デスクトップ版 / Antigravity / Unity Hub / Steam）: インターネット接続および `winget.exe`（Microsoft Store の「アプリ インストーラー」）
+
+## Python の初回セットアップ
+
+`LAUNCH_GUI.bat` で `1` を選ぶと Python の導入が始まります。完了メッセージが表示されたら、任意のキーで終了し、`LAUNCH_GUI.bat` をもう一度開いてください。`2` を選ぶと、次のコマンドで簡易版のツールセットアップが始まります。何も入力せずに Enter を押すと終了します。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\app\install_all.ps1 -Force
+```
+
+Windows x64 でインターネットに接続していれば、Python 3.14.10 の公式インストーラーを取得し、SHA-256 を確認してから、自分の Windows アカウントに Python と `tkinter` を自動でインストールします。管理者権限や WinGet は不要です。
+
+失敗時はコンソールに理由が表示され、インストーラーの実行ログは `app\logs\` に保存されます。
 
 ## GUI からの起動（推奨）
 
@@ -93,6 +104,7 @@ README.md
 LICENSE
 簡易コマンド集.txt
 app\
+  launch_gui.ps1               # GUI の起動と Python の自動導入
   setup_gui.py                 # メイン GUI
   resource_links_gui.py        # 公式ダウンロードリンク集 GUI
   install_all.ps1              # セットアップ本体スクリプト
@@ -166,6 +178,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\app\install_all.ps1 -F
 PowerShell の実行ポリシーは、Node.js または Codex CLI が対象に含まれる場合に未設定のときのみ `CurrentUser` を `RemoteSigned` に設定します。
 
 ## ログ確認
+
+セットアップの失敗時は、GUI に表示されたエラーコード（例 `SU101`）を [セットアップのエラーガイド](SETUP_ERRORS.md) で検索できます。
 
 メインログ:
 

@@ -9,20 +9,14 @@ param(
     [string]$SoftwareIds = "",
     [string]$LaunchAppIds = "",
     [string]$BrowserTabIds = "",
-    [ValidateSet("Desktop", "Web", "None")][string]$ChatGPTMode = "Desktop"
+    [ValidateSet("Desktop", "Web", "None")][string]$ChatGPTMode = "Desktop",
+    [switch]$GuiOutput,
+    [ValidatePattern('^[a-f0-9]{32}$')][string]$ElevationRunId
 )
 
 $ErrorActionPreference = "Stop"
-
-if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
-    $InstallRoot = "C:\Tools"
-}
-$InstallRoot = $InstallRoot.Trim()
-if ($InstallRoot -match '["\r\n]') {
-    throw "Invalid InstallRoot path: contains disallowed characters."
-}
-if ($InstallRoot.Length -gt 3) {
-    $InstallRoot = $InstallRoot.TrimEnd('\', '/')
+if ($GuiOutput) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 }
 
 $Script:AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -31,6 +25,9 @@ $Script:ResourceDir = Join-Path $Script:BaseDir "resource"
 $Script:ConfigPath = Join-Path $Script:AppDir "config\software.json"
 $Script:LogDir = Join-Path $Script:AppDir "logs"
 $Script:MainLog = Join-Path $Script:LogDir "install.log"
+$Script:ElevationErrorPath = if ($ElevationRunId) {
+    Join-Path $Script:LogDir "setup-errors-$ElevationRunId.txt"
+}
 $Script:Results = New-Object System.Collections.Generic.List[object]
 $Script:GitInstallJob = $null
 $Script:SelectedSoftwareIds = @()
@@ -50,13 +47,49 @@ function Write-Log {
         [ValidateSet("INFO", "WARN", "ERROR", "DRYRUN")][string]$Level = "INFO"
     )
 
-    if (-not (Test-Path -LiteralPath $Script:LogDir)) {
-        New-Item -ItemType Directory -Path $Script:LogDir -Force | Out-Null
-    }
-
     $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
-    Add-Content -LiteralPath $Script:MainLog -Value $line -Encoding UTF8
+    try {
+        if (-not (Test-Path -LiteralPath $Script:LogDir)) {
+            New-Item -ItemType Directory -Path $Script:LogDir -Force | Out-Null
+        }
+        Add-Content -LiteralPath $Script:MainLog -Value $line -Encoding UTF8
+    }
+    catch {
+        $_.Exception.Data["SetupErrorCode"] = "SU004"
+        throw
+    }
     Write-Host $line
+}
+
+function Stop-Setup {
+    param([string]$Code, [string]$Message)
+
+    $exception = [InvalidOperationException]::new($Message)
+    $exception.Data["SetupErrorCode"] = $Code
+    throw $exception
+}
+
+function Write-SetupFailure {
+    param([System.Management.Automation.ErrorRecord]$Failure)
+
+    $code = $Failure.Exception.Data["SetupErrorCode"]
+    if (-not $code) { $code = "SU999" }
+    $step = $Failure.Exception.Data["SetupStep"]
+    $message = $Failure.Exception.Message
+    if ($step) { $message = "{0}: {1}" -f $step, $message }
+    $entry = "[SETUP-ERROR] $code $($message -replace '[\r\n]+', ' ')"
+    Write-Host $entry
+
+    # A RunAs child has its own console. Keep its report separate from install.log.
+    if ($Script:ElevationErrorPath) {
+        Add-Content -LiteralPath $Script:ElevationErrorPath -Value $entry -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    try {
+        Write-Log "[$code] $message" "ERROR"
+    }
+    catch {
+        Write-Host "Could not write install.log: $($_.Exception.Message)"
+    }
 }
 
 function Add-Result {
@@ -166,6 +199,8 @@ function Restart-AsAdminIfNeeded {
         return
     }
 
+    $childRunId = [guid]::NewGuid().ToString("N")
+    $childErrorPath = Join-Path $Script:LogDir "setup-errors-$childRunId.txt"
     $arguments = @(
         "-NoProfile",
         "-ExecutionPolicy",
@@ -173,6 +208,7 @@ function Restart-AsAdminIfNeeded {
         "-File",
         "`"$PSCommandPath`""
     )
+    $arguments += @("-ElevationRunId", $childRunId)
     if ($Force) { $arguments += "-Force" }
     if ($InstallRoot) {
         $arguments += "-InstallRoot"
@@ -197,18 +233,37 @@ function Restart-AsAdminIfNeeded {
     $arguments += "-DeferChatGPTInstall"
 
     Write-Log "Restarting as administrator."
-    $process = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -Verb RunAs -PassThru
-    # Wait for setup itself; an installer may leave a descendant process running.
-    $process.WaitForExit()
+    try {
+        $process = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -Verb RunAs -PassThru
+        # Retain a process handle so Windows PowerShell can read its exit code after exit.
+        $null = $process.Handle
+        # Wait for setup itself; an installer may leave a descendant process running.
+        $process.WaitForExit()
+        $childErrors = if (Test-Path -LiteralPath $childErrorPath -PathType Leaf) {
+            Get-Content -LiteralPath $childErrorPath -Encoding UTF8
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $childErrorPath -ErrorAction SilentlyContinue
+    }
+    foreach ($childError in $childErrors) {
+        Write-Host $childError
+    }
     Write-Log "Administrator setup process exit code: $($process.ExitCode)"
 
-    if ($process.ExitCode -eq 0) {
-        Write-Log "Administrator setup completed. Continuing in the original user process."
-        Complete-Setup
-        Show-Summary
+    if ($childErrors) { exit 1 }
+    if ($process.ExitCode -ne 0) {
+        if ($null -eq $process.ExitCode) {
+            Stop-Setup "SU007" "Administrator setup did not provide an exit code."
+        }
+        Stop-Setup "SU007" "Administrator setup exited with code $($process.ExitCode)."
     }
 
-    exit $process.ExitCode
+    Write-Log "Administrator setup completed. Continuing in the original user process."
+    Complete-Setup
+    Show-Summary
+    if ($Script:Results.Status -contains "Failed") { exit 1 }
+    exit 0
 }
 
 function Test-CommandExists {
@@ -237,10 +292,13 @@ function Get-FileSha256 {
 }
 
 function Get-ConfiguredSoftware {
-    if (-not (Test-Path -LiteralPath $Script:ConfigPath)) {
-        throw "Config file was not found: $Script:ConfigPath"
+    try {
+        return Get-Content -Raw -Encoding UTF8 -LiteralPath $Script:ConfigPath | ConvertFrom-Json
     }
-    return Get-Content -Raw -Encoding UTF8 -LiteralPath $Script:ConfigPath | ConvertFrom-Json
+    catch {
+        $_.Exception.Data["SetupErrorCode"] = "SU003"
+        throw
+    }
 }
 
 function Get-SoftwareItem {
@@ -248,7 +306,7 @@ function Get-SoftwareItem {
     $config = Get-ConfiguredSoftware
     $item = $config.software | Where-Object { $_.id -eq $Id } | Select-Object -First 1
     if (-not $item) {
-        throw "software.json item was not found: $Id"
+        Stop-Setup "SU003" "software.json item was not found: $Id"
     }
     return $item
 }
@@ -301,8 +359,20 @@ function Find-LocalInstaller {
     return $null
 }
 
+function Get-GodotInstallPath {
+    param([string]$ChildPath)
+
+    try {
+        return Join-Path $InstallRoot $ChildPath
+    }
+    catch {
+        $_.Exception.Data["SetupErrorCode"] = "SU005"
+        throw
+    }
+}
+
 function Find-InstalledGodotInRoot {
-    $godotDir = Join-Path $InstallRoot "Godot"
+    $godotDir = Get-GodotInstallPath "Godot"
     if (Test-Path -LiteralPath $godotDir) {
         $matches = @(Get-ChildItem -LiteralPath $godotDir -Filter "Godot_v*_win64.exe" -File -ErrorAction SilentlyContinue)
         if ($matches.Count -gt 0) {
@@ -325,7 +395,7 @@ function Test-SoftwareItemInstalled {
                 return $inRoot
             }
             if ($Item.destinationRelativePath) {
-                $configuredPath = Join-Path $InstallRoot $Item.destinationRelativePath
+                $configuredPath = Get-GodotInstallPath $Item.destinationRelativePath
                 if (Test-Path -LiteralPath $configuredPath) {
                     return $configuredPath
                 }
@@ -405,7 +475,7 @@ function Assert-RequiredFiles {
         $path = Find-LocalInstaller -Item $item
         if (-not $path) {
             $expectedDesc = if ($item.filePattern) { $item.filePattern } else { $item.fileName }
-            throw "Required file was not found in resource\: $expectedDesc"
+            Stop-Setup "SU101" "Required file was not found in resource\: $expectedDesc"
         }
 
         $matchedName = Split-Path -Leaf $path
@@ -415,7 +485,7 @@ function Assert-RequiredFiles {
         $isExactRecommended = $item.fileName -and ($matchedName.ToLowerInvariant() -eq $item.fileName.ToLowerInvariant())
         if ($isExactRecommended -and $item.expectedSha256 -and $item.expectedSha256.Trim().Length -gt 0) {
             if ($sha.ToUpperInvariant() -ne $item.expectedSha256.ToUpperInvariant()) {
-                throw "SHA256 mismatch: resource\$matchedName"
+                Stop-Setup "SU102" "SHA256 mismatch: resource\$matchedName"
             }
             Write-Log "SHA256 verified: resource\$matchedName"
         }
@@ -493,7 +563,7 @@ function Get-GodotPath {
     }
 
     $item = Get-SoftwareItem -Id "godot"
-    $configuredPath = Join-Path $InstallRoot $item.destinationRelativePath
+    $configuredPath = Get-GodotInstallPath $item.destinationRelativePath
     if (Test-Path -LiteralPath $configuredPath) {
         return $configuredPath
     }
@@ -549,7 +619,7 @@ function Install-7Zip {
 
     $installer = Find-LocalInstaller -Item $item
     if (-not $installer) {
-        throw "$name installer was not found in resource\"
+        Stop-Setup "SU101" "$name installer was not found in resource\"
     }
     if ($DryRun) {
         Write-Log "DryRun: 7-Zip installer will not be called: $installer" "DRYRUN"
@@ -573,9 +643,9 @@ function Install-Godot {
 
     $source = Find-LocalInstaller -Item $item
     if (-not $source) {
-        throw "Godot executable was not found in resource\"
+        Stop-Setup "SU101" "Godot executable was not found in resource\"
     }
-    $destination = Join-Path (Join-Path $InstallRoot "Godot") (Split-Path -Leaf $source)
+    $destination = Join-Path (Get-GodotInstallPath "Godot") (Split-Path -Leaf $source)
 
     if (Test-Path -LiteralPath $destination) {
         Write-Log "$name is already placed. Skipping: $destination"
@@ -617,7 +687,7 @@ function Install-Node {
 
     $msi = Find-LocalInstaller -Item $item
     if (-not $msi) {
-        throw "$name MSI was not found in resource\"
+        Stop-Setup "SU101" "$name MSI was not found in resource\"
     }
     $nodeLog = Join-Path $Script:LogDir "node-install.log"
     if ($DryRun) {
@@ -790,7 +860,7 @@ function Install-SourcetreeEnterprise {
 
     $msi = Find-LocalInstaller -Item $item
     if (-not $msi) {
-        throw "$name MSI was not found in resource\"
+        Stop-Setup "SU101" "$name MSI was not found in resource\"
     }
     if ((Split-Path -Leaf $msi) -notmatch '^SourcetreeEnterpriseSetup_.*\.msi$') {
         throw "Sourcetree Enterprise must use a SourcetreeEnterpriseSetup MSI."
@@ -831,7 +901,7 @@ function Install-VSCode {
 
     $installer = Find-LocalInstaller -Item $item
     if (-not $installer) {
-        throw "$name installer was not found in resource\"
+        Stop-Setup "SU101" "$name installer was not found in resource\"
     }
     $vscodeLog = Join-Path $Script:LogDir "vscode-install.log"
     if ($DryRun) {
@@ -883,7 +953,7 @@ function Install-WingetOrLocalApp {
     }
 
     if (-not $item.wingetId) {
-        throw "$name installer was not found in resource\ and no wingetId is configured."
+        Stop-Setup "SU101" "$name installer was not found in resource\ and no wingetId is configured."
     }
 
     $arguments = @(
@@ -899,14 +969,15 @@ function Install-WingetOrLocalApp {
 
     $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
     if (-not $winget) {
-        throw "$name requires winget.exe (or a local installer in resource\). Install App Installer from Microsoft Store or download from $($item.downloadUrl)."
+        Stop-Setup "SU204" "$name requires winget.exe (or a local installer in resource\). Install App Installer from Microsoft Store or download from $($item.downloadUrl)."
     }
 
     try {
         $exitCode = Invoke-ExternalProcess -FilePath $winget.Source -ArgumentList $arguments -SuccessExitCodes (@(0, 3010) + $Script:WingetAlreadyInstalledExitCodes)
     }
     catch {
-        throw "$name installation via winget failed. You can also download manually from $($item.downloadUrl). $($_.Exception.Message)"
+        if ($_.Exception.Data["SetupErrorCode"]) { throw }
+        Stop-Setup "SU205" "$name installation via winget failed. You can also download manually from $($item.downloadUrl). $($_.Exception.Message)"
     }
 
     if ($Script:WingetAlreadyInstalledExitCodes -contains $exitCode) {
@@ -974,10 +1045,10 @@ function Install-CodexCli {
         Write-Log "DryRun: node.exe or npm.cmd is not currently available. Planned Codex npm command will still be shown." "WARN"
     }
     elseif (-not $nodeAvailable) {
-        throw "Codex CLI precheck failed: node.exe was not found."
+        Stop-Setup "SU206" "Codex CLI precheck failed: node.exe was not found."
     }
     elseif (-not $npmAvailable) {
-        throw "Codex CLI precheck failed: npm.cmd was not found."
+        Stop-Setup "SU206" "Codex CLI precheck failed: npm.cmd was not found."
     }
 
     $codexLog = Join-Path $Script:LogDir "codex-install.log"
@@ -989,17 +1060,22 @@ function Install-CodexCli {
         return
     }
 
-    try {
-        Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $installCommand)
-    }
-    catch {
-        Write-Log "Codex CLI install failed. Retrying once with optional dependencies." "WARN"
-        $retryCommand = 'npm i -g @openai/codex@latest --include=optional 1>> "' + $codexLog + '" 2>>&1'
-        Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $retryCommand)
+    Invoke-SetupStep $name "SU207" {
+        try {
+            Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $installCommand)
+        }
+        catch {
+            if ($_.Exception.Data["SetupErrorCode"]) { throw }
+            Write-Log "Codex CLI install failed. Retrying once with optional dependencies." "WARN"
+            $retryCommand = 'npm i -g @openai/codex@latest --include=optional 1>> "' + $codexLog + '" 2>>&1'
+            Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $retryCommand)
+        }
     }
 
     $versionCommand = 'codex --version 1>> "' + $codexLog + '" 2>>&1'
-    Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $versionCommand)
+    Invoke-SetupStep $name "SU208" {
+        Invoke-ExternalProcess -FilePath "cmd.exe" -ArgumentList @("/c", $versionCommand)
+    }
     $version = Get-CommandVersion -Command "codex" -Arguments @("--version")
     Write-Log "codex version: $version"
     Add-Result $name "Installed" $version
@@ -1033,14 +1109,15 @@ function Install-ChatGPTDesktop {
 
     $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
     if (-not $winget) {
-        throw "ChatGPT Desktop requires winget.exe. Install or update App Installer from Microsoft Store, then run setup again."
+        Stop-Setup "SU204" "ChatGPT Desktop requires winget.exe. Install or update App Installer from Microsoft Store, then run setup again."
     }
 
     try {
         $exitCode = Invoke-ExternalProcess -FilePath $winget.Source -ArgumentList $arguments -SuccessExitCodes (@(0, 3010) + $Script:WingetAlreadyInstalledExitCodes)
     }
     catch {
-        throw "ChatGPT Desktop installation failed. Check your network, Microsoft Store access, and winget diagnostic logs. $($_.Exception.Message)"
+        if ($_.Exception.Data["SetupErrorCode"]) { throw }
+        Stop-Setup "SU205" "ChatGPT Desktop installation failed. Check your network, Microsoft Store access, and winget diagnostic logs. $($_.Exception.Message)"
     }
     $installed = Get-ChatGPTPackage
     if (-not $installed) {
@@ -1103,15 +1180,19 @@ function Start-DesktopApplication {
 }
 
 function Invoke-SetupStep {
-    param([string]$Name, [scriptblock]$Action)
+    param([string]$Name, [string]$ErrorCode, [scriptblock]$Action, [switch]$ContinueOnError)
 
     try {
         & $Action
     }
     catch {
-        $message = $_.Exception.Message
-        Write-Log "${Name}: $message" "ERROR"
-        Add-Result $Name "Failed" $message
+        $data = $_.Exception.Data
+        if (-not $data["SetupErrorCode"]) { $data["SetupErrorCode"] = $ErrorCode }
+        if (-not $data["SetupStep"]) { $data["SetupStep"] = $Name }
+        if (-not $ContinueOnError) { throw }
+
+        Write-SetupFailure $_
+        Add-Result $Name "Failed" $_.Exception.Message
     }
 }
 
@@ -1146,10 +1227,10 @@ function Open-InstalledApps {
             continue
         }
 
-        Invoke-SetupStep $resultName {
+        Invoke-SetupStep $resultName "SU301" {
             Start-DesktopApplication -FilePath $target.Path
             Add-Result $resultName "LaunchRequested" $target.Path
-        }
+        } -ContinueOnError
     }
 }
 
@@ -1242,12 +1323,12 @@ function Complete-Setup {
     }
     else {
         if (Test-SoftwareSelected -Id "antigravity") {
-            Invoke-SetupStep "Google Antigravity installation" { Install-WingetOrLocalApp -Id "antigravity" }
+            Invoke-SetupStep "Google Antigravity installation" "SU201" { Install-WingetOrLocalApp -Id "antigravity" } -ContinueOnError
         }
 
         if (Test-SoftwareSelected -Id "chatgpt") {
             if ($ChatGPTMode -eq "Desktop") {
-                Invoke-SetupStep "ChatGPT Desktop installation" { Install-ChatGPTDesktop }
+                Invoke-SetupStep "ChatGPT Desktop installation" "SU209" { Install-ChatGPTDesktop } -ContinueOnError
             }
             elseif ($ChatGPTMode -eq "Web") {
                 Write-Log "ChatGPT Web mode selected. Desktop app installation skipped; Web version will be opened in browser."
@@ -1261,20 +1342,16 @@ function Complete-Setup {
     }
 
     if (-not $SkipAppLaunches) {
-        Invoke-SetupStep "Installed apps launch" { Open-InstalledApps }
+        Invoke-SetupStep "Installed apps launch" "SU301" { Open-InstalledApps } -ContinueOnError
         if ((Test-SoftwareSelected -Id "chatgpt") -and ($ChatGPTMode -eq "Desktop") -and (Test-LaunchSelected -Id "chatgpt")) {
             if (-not ($Script:Results | Where-Object { $_.Name -eq "ChatGPT Desktop installation" -and $_.Status -eq "Failed" })) {
-                Invoke-SetupStep "ChatGPT Desktop launch" { Open-ChatGPTDesktop }
+                Invoke-SetupStep "ChatGPT Desktop launch" "SU301" { Open-ChatGPTDesktop } -ContinueOnError
             }
         }
     }
 
     if (-not $SkipChromeTabs) {
-        Invoke-SetupStep "Google Chrome tabs" { Open-ChromeTabs }
-    }
-
-    if ($Script:Results.Status -contains "Failed") {
-        throw "One or more setup or launch steps failed. See the individual errors in install.log."
+        Invoke-SetupStep "Google Chrome tabs" "SU302" { Open-ChromeTabs } -ContinueOnError
     }
 }
 
@@ -1312,65 +1389,83 @@ function Initialize-Log {
 }
 
 try {
+    if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+        $InstallRoot = "C:\Tools"
+    }
+    $InstallRoot = $InstallRoot.Trim()
+    if ($InstallRoot -match '["\r\n]') {
+        Stop-Setup "SU005" "Invalid InstallRoot path: contains disallowed characters."
+    }
+    if ($InstallRoot.Length -gt 3) {
+        $InstallRoot = $InstallRoot.TrimEnd('\', '/')
+    }
+
     Set-Location -LiteralPath $Script:BaseDir
-    Initialize-Selections
-    Initialize-Log
-    Restart-AsAdminIfNeeded
-    Assert-RequiredFiles
+    Invoke-SetupStep "Software configuration" "SU003" { Initialize-Selections }
+    Invoke-SetupStep "Log initialization" "SU004" { Initialize-Log }
+    Invoke-SetupStep "Administrator setup" "SU006" { Restart-AsAdminIfNeeded }
+    Invoke-SetupStep "Local installer checks" "SU103" { Assert-RequiredFiles }
 
     if (Test-SoftwareSelected -Id "git") {
-        $Script:GitInstallJob = Start-GitInstallJob
+        $Script:GitInstallJob = Invoke-SetupStep "Git for Windows job" "SU203" { Start-GitInstallJob }
     }
     if (Test-SoftwareSelected -Id "7zip") {
-        Install-7Zip
+        Invoke-SetupStep "7-Zip installation" "SU201" { Install-7Zip }
     }
     if (Test-SoftwareSelected -Id "godot") {
-        Install-Godot
+        Invoke-SetupStep "Godot placement" "SU202" { Install-Godot }
     }
     if (Test-SoftwareSelected -Id "node") {
-        Install-Node
+        Invoke-SetupStep "Node.js installation" "SU201" { Install-Node }
     }
     if (Test-SoftwareSelected -Id "codex") {
-        Install-CodexCli
+        Invoke-SetupStep "Codex CLI installation" "SU207" { Install-CodexCli }
     }
     if ((Test-SoftwareSelected -Id "node") -or (Test-SoftwareSelected -Id "codex")) {
         Set-UserExecutionPolicy
     }
     if ($Script:GitInstallJob) {
-        Wait-GitInstallJob -Job $Script:GitInstallJob
+        Invoke-SetupStep "Git for Windows installation" "SU203" { Wait-GitInstallJob -Job $Script:GitInstallJob }
         $Script:GitInstallJob = $null
     }
     if (Test-SoftwareSelected -Id "sourcetree") {
-        Install-SourcetreeEnterprise
+        Invoke-SetupStep "Sourcetree Enterprise installation" "SU201" { Install-SourcetreeEnterprise }
     }
     if (Test-SoftwareSelected -Id "vscode") {
-        Install-VSCode
+        Invoke-SetupStep "Visual Studio Code installation" "SU201" { Install-VSCode }
     }
     if (Test-SoftwareSelected -Id "unity") {
-        Install-WingetOrLocalApp -Id "unity"
+        Invoke-SetupStep "Unity Hub installation" "SU201" { Install-WingetOrLocalApp -Id "unity" }
     }
     if (Test-SoftwareSelected -Id "steam") {
-        Install-WingetOrLocalApp -Id "steam"
+        Invoke-SetupStep "Steam installation" "SU201" { Install-WingetOrLocalApp -Id "steam" }
     }
 
     Complete-Setup
     Show-Summary
+    if ($Script:Results.Status -contains "Failed") { exit 1 }
     Write-Log "Completed at: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
     exit 0
 }
 catch {
+    $setupFailure = $_
+    Write-SetupFailure $setupFailure
     if ($Script:GitInstallJob -and $Script:GitInstallJob.State -in @("Running", "NotStarted")) {
-        Write-Log "Waiting for Git for Windows background install job before exiting after an error." "WARN"
         try {
-            Wait-GitInstallJob -Job $Script:GitInstallJob
+            Write-Log "Waiting for Git for Windows background install job before exiting after an error." "WARN"
+            Invoke-SetupStep "Git for Windows installation" "SU203" { Wait-GitInstallJob -Job $Script:GitInstallJob }
             $Script:GitInstallJob = $null
         }
         catch {
-            Write-Log "Git background install also failed: $($_.Exception.Message)" "ERROR"
+            Write-SetupFailure $_
         }
     }
-    Write-Log "Error: $($_.Exception.Message)" "ERROR"
-    Write-Log "Details: $($_ | Out-String)" "ERROR"
-    Show-Summary
+    try {
+        Write-Log "Details: $($setupFailure | Out-String)" "ERROR"
+        Show-Summary
+    }
+    catch {
+        Write-Host "Could not finish the setup log: $($_.Exception.Message)"
+    }
     exit 1
 }

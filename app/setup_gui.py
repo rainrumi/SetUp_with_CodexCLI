@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,14 @@ from resource_links_gui import (
 INSTALL_SCRIPT = APP_DIR / "install_all.ps1"
 LINKS_GUI_SCRIPT = APP_DIR / "resource_links_gui.py"
 SETTINGS_PATH = APP_DIR / "config" / "gui_settings.json"
+ERROR_GUIDE = BASE_DIR / "SETUP_ERRORS.md"
+SETUP_ERROR_LINE = re.compile(r"^\[SETUP-ERROR\] (SU\d{3}) (.+)$")
+ERROR_GUIDE_ENTRY = re.compile(
+    r"^- エラーコード `(SU\d{3})`\n"
+    r"  - 原因 (.+)\n"
+    r"  - 解決法\n((?:    - [^\n]+(?:\n|$))+)",
+    re.MULTILINE,
+)
 
 
 class SetupGuiApp(tk.Tk):
@@ -537,10 +546,12 @@ class SetupGuiApp(tk.Tk):
             for it in missing_items
         )
         open_links = messagebox.askyesno(
-            "不足ファイルの確認",
+            "不足ファイルの確認 [SU101]",
+            "エラーコード SU101\n"
             "resource フォルダ内に必要なファイルが存在しません。\n\n"
             "【ダウンロードが必要なファイル】\n"
             f"{bullets}\n\n"
+            f"対処ガイド {ERROR_GUIDE.name}\n"
             "ダウンロードリンク集を開きますか？",
             parent=self,
         )
@@ -558,7 +569,7 @@ class SetupGuiApp(tk.Tk):
                 cwd=str(BASE_DIR),
             )
         except Exception as exc:
-            messagebox.showerror("エラー", f"ダウンロードリンク集 GUI を起動できませんでした:\n{exc}")
+            self._show_setup_errors([("SU009", str(exc))])
 
     def _append_log(self, text: str) -> None:
         self.log_text.configure(state=tk.NORMAL)
@@ -586,12 +597,44 @@ class SetupGuiApp(tk.Tk):
         else:
             self.progress.stop()
 
+    def _show_setup_errors(
+        self, failures: list[tuple[str, str]], exit_code: int | None = None
+    ) -> None:
+        try:
+            guide_text = ERROR_GUIDE.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            guide_text = ""
+        guide = {
+            code: (cause, solution) for code, cause, solution in ERROR_GUIDE_ENTRY.findall(guide_text)
+        }
+
+        entries = []
+        for code, detail in dict.fromkeys(failures):
+            lines = [f"エラーコード {code}"]
+            if code in guide:
+                cause, solutions = guide[code]
+                lines.extend((f"原因 {cause}", "解決法"))
+                for step in re.findall(r"^    - (.+)$", solutions, re.MULTILINE):
+                    lines.append("  ・" + step.replace("`", ""))
+            if detail:
+                if len(detail) > 240:
+                    detail = f"{detail[:160]} … {detail[-76:]}"
+                lines.append(f"詳細 {detail}")
+            entries.append("\n".join(lines))
+
+        footer = [f"対処ガイド {ERROR_GUIDE.name}"]
+        if exit_code is not None:
+            footer.append(f"終了コード {exit_code}")
+            footer.append(r"詳細ログ app\logs\install.log または画面のログ欄")
+        entries.append("\n".join(footer))
+        messagebox.showerror("セットアップエラー", "\n\n".join(entries), parent=self)
+
     def start_setup(self, dry_run: bool = False) -> None:
         if self.is_running:
             return
 
         if not INSTALL_SCRIPT.is_file():
-            messagebox.showerror("エラー", f"install_all.ps1 が見つかりません:\n{INSTALL_SCRIPT}")
+            self._show_setup_errors([("SU001", str(INSTALL_SCRIPT))])
             return
 
         selected_software = [
@@ -615,10 +658,12 @@ class SetupGuiApp(tk.Tk):
             return
 
         install_root = self.install_root_var.get().strip() or r"C:\Tools"
-        RESOURCE_DIR.mkdir(parents=True, exist_ok=True)
-
-        # Check resource files only for selected software that will actually use them
-        missing_needed = self.get_missing_needed_items(selected_software, install_root)
+        try:
+            RESOURCE_DIR.mkdir(parents=True, exist_ok=True)
+            missing_needed = self.get_missing_needed_items(selected_software, install_root)
+        except (OSError, ValueError) as exc:
+            self._show_setup_errors([("SU008", str(exc))])
+            return
         if missing_needed:
             self._prompt_open_resource_links_gui(missing_needed)
             return
@@ -644,6 +689,7 @@ class SetupGuiApp(tk.Tk):
             chatgpt_mode,
             "-InstallRoot",
             install_root,
+            "-GuiOutput",
         ]
         if dry_run:
             cmd.append("-DryRun")
@@ -661,6 +707,7 @@ class SetupGuiApp(tk.Tk):
 
     def _run_powershell_worker(self, cmd: list[str], dry_run: bool) -> None:
         exit_code = -1
+        failures: list[tuple[str, str]] = []
         try:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             env = os.environ.copy()
@@ -678,25 +725,30 @@ class SetupGuiApp(tk.Tk):
             assert self.running_process.stdout is not None
             for line in self.running_process.stdout:
                 self.log_queue.put(line)
+                match = SETUP_ERROR_LINE.fullmatch(line.rstrip("\r\n"))
+                if match:
+                    failures.append((match[1], match[2]))
             exit_code = self.running_process.wait()
         except Exception as exc:
             self.log_queue.put(f"\n[GUI ERROR] {exc}\n")
+            failures.append(("SU002", str(exc)))
         finally:
             self.running_process = None
-            self.after(0, self._on_setup_finished, exit_code, dry_run)
+            self.after(0, self._on_setup_finished, exit_code, dry_run, failures)
 
-    def _on_setup_finished(self, exit_code: int, dry_run: bool) -> None:
+    def _on_setup_finished(
+        self, exit_code: int, dry_run: bool, failures: list[tuple[str, str]]
+    ) -> None:
         if exit_code == 0:
             label = "DryRun完了" if dry_run else "セットアップ完了"
             self._set_running_state(False, label)
             self.log_queue.put(f"\n=== {label} (ExitCode=0) ===\n")
         else:
-            self._set_running_state(False, f"エラー終了 (ExitCode={exit_code})")
+            if not failures:
+                failures = [("SU999", "原因の特定には画面のログ欄を確認してください。")]
+            self._set_running_state(False, f"エラー終了 ({failures[0][0]})")
             self.log_queue.put(f"\n=== エラー終了 (ExitCode={exit_code}) ===\n")
-            messagebox.showerror(
-                "セットアップエラー",
-                f"処理がエラーで終了しました (ExitCode={exit_code})。\nログ欄または app\\logs\\install.log を確認してください。",
-            )
+            self._show_setup_errors(failures, exit_code)
 
 
 def main() -> int:
